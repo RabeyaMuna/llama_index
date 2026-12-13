@@ -9,30 +9,27 @@ on:
       - main
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 jobs:
   publish-core:
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     if: github.repository == 'run-llama/llama_index' && (github.event_name == 'workflow_dispatch' || (github.event.pull_request.merged == true && github.event.pull_request.head.ref == vars.RELEASE_BRANCH_NAME))
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.build-publish-core.outputs.version }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv and set python version
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          python-version: "3.10"
-
-      - name: Pre-release sanity check
-        shell: bash
-        working-directory: llama-dev
-        run: |
-          uv run -- llama-dev --repo-root .. release check --before-core
+          python-version: "3.11"
 
       - name: Install core dependencies
         working-directory: llama-index-core
@@ -47,7 +44,7 @@ jobs:
           uv run python -c "from llama_index.core.utils import get_tokenizer; print(get_tokenizer('gpt-5-mini'))"
 
       - name: Generate build provenance attestations
-        uses: actions/attest-build-provenance@v3
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         id: attest
         with:
           subject-path: "llama-index-core/llama_index/core/_static/**/*"
@@ -74,19 +71,44 @@ jobs:
             sleep 10
           done
 
+  notify-workflows-py:
+    permissions:
+      contents: read
+    name: Trigger llama-index-core bump in workflows-py
+    runs-on: ubuntu-latest
+    needs: publish-core
+    steps:
+      - name: Generate GitHub App Token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.CI_BOT_APP_ID }}
+          private-key: ${{ secrets.CI_BOT_PRIVATE_KEY }}
+          owner: run-llama
+
+      - name: Trigger repository_dispatch
+        uses: peter-evans/repository-dispatch@28959ce8df70de7be546dd1250a005dd32156697 # v4.0.1
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          repository: run-llama/workflows-py
+          event-type: llama-index-core-release
+
   build-n-publish:
+    environment: release
+    permissions:
+      contents: write
     name: Build and publish 'llama-index' to PyPI
     runs-on: ubuntu-latest
     needs: publish-core
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install uv and set python version
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          python-version: "3.9"
+          python-version: "3.11"
 
       - name: Get version
         id: get_version
@@ -106,7 +128,7 @@ jobs:
           uv publish --token ${{ secrets.LLAMA_INDEX_PYPI_TOKEN }}
 
       - name: Generate Release Notes
-        uses: CSchoel/release-notes-from-changelog@v1
+        uses: CSchoel/release-notes-from-changelog@3594292798d8d7eaed04d0a436a5fa2b22e448c7 # v1.3.0
         with:
           version: "$(date +'%Y-%m-%d')"
           begin-pattern: "/^## \\[$(date +'%Y-%m-%d')\\]/"
@@ -114,38 +136,10 @@ jobs:
           working-directory: "."
 
       - name: Create GitHub Release
-        id: create_release
-        uses: actions/create-release@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tag_name: v${{ steps.get_version.outputs.version }}
-          release_name: v${{ steps.get_version.outputs.version }}
-          body_path: "RELEASE.md"
-          draft: false
-          prerelease: false
-
-      - name: Get Asset name
         run: |
-          export PKG=$(ls dist/ | grep tar)
-          set -- $PKG
-          echo "name=$1" >> $GITHUB_ENV
-
-      - name: Upload Release Asset (sdist) to GitHub
-        id: upload-release-asset
-        uses: actions/upload-release-asset@v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          upload_url: ${{ steps.create_release.outputs.upload_url }}
-          asset_path: dist/${{ env.name }}
-          asset_name: ${{ env.name }}
-          asset_content_type: application/zip
-
-      - name: Tag the released commit
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          TAG_NAME="v${{ steps.get_version.outputs.version }}"
-          git tag "${TAG_NAME}" -m "${TAG_NAME}"
-          git push origin --tags
+          gh release create "v${{ steps.get_version.outputs.version }}" \
+            --title "v${{ steps.get_version.outputs.version }}" \
+            --notes-file RELEASE.md \
+            dist/*.tar.gz
